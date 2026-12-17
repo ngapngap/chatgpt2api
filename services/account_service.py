@@ -476,7 +476,10 @@ class AccountService:
                 if old_inflight:
                     self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
             self._accounts[new_token] = account
-            self._save_accounts()
+            # rotated 时必须把旧 token 行从存储里删掉：_save_accounts 会把磁盘上的
+            # 旧行 merge 回内存（{**latest_storage, **local}），不传 removed_tokens
+            # 旧 token 行就复活 → 每次 rotate 泄漏一行（43→100+ rows 的根因）。
+            self._save_accounts(removed_tokens={old_token} if rotated else None)
             self._image_slot_condition.notify_all()
 
         log_service.add(
@@ -550,6 +553,18 @@ class AccountService:
     _OTP_RELOGIN_MIN_INTERVAL_SECS = 1800
 
     @staticmethod
+    def _otp_error_is_permanent(error: str) -> bool:
+        """Lỗi vĩnh viễn: account bị khóa/deactivated — retry OTP sẽ không bao giờ thành công."""
+        e = str(error or "").lower()
+        return any(sig in e for sig in (
+            "account_deactivated",
+            "deactivat",
+            "otp_validate_failed_403",
+            "authorize_redirect_error",
+            "otp_login_exception",  # exception thường là state/session bể vĩnh viễn
+        ))
+
+    @staticmethod
     def _otp_relogin_allowed(account: dict) -> bool:
         """OTP-only re-login is throttled: at most one attempt per 30 minutes."""
         last = AccountService._parse_time(account.get("last_otp_relogin_at"))
@@ -569,11 +584,40 @@ class AccountService:
                 if account is not None:
                     self._accounts[self._resolve_access_token_locked(access_token)] = account
                     self._save_accounts()
+        otp_fail_counter = 0
         if not result.get("ok"):
+            error_str = str(result.get("error") or "")
+            with self._lock:
+                resolved = self._resolve_access_token_locked(access_token)
+                current = self._accounts.get(resolved)
+                if current is not None:
+                    otp_fail_counter = int(current.get("otp_relogin_fail_count") or 0) + 1
+                    next_item = dict(current)
+                    next_item["otp_relogin_fail_count"] = otp_fail_counter
+                    next_item["last_otp_relogin_at"] = datetime.now(timezone.utc).isoformat()
+                    # Account bị khóa/deactivated: OTP vẫn send+validate được nhưng không
+                    # bao giờ login nổi -> không có counter thì loop gửi OTP vô hạn
+                    # (mỗi attempt spam email thật, flag domain). Đạt ngưỡng -> 禁用,
+                    # sweep chỉ relogin status 异常 nên 禁用 = dừng hẳn vòng lặp.
+                    account = self._normalize_account(next_item)
+                    if account is not None:
+                        if otp_fail_counter >= self._OTP_RELOGIN_MAX_FAILURES or self._otp_error_is_permanent(error_str):
+                            next_item["status"] = "禁用"
+                            account = self._normalize_account(next_item)
+                            log_service.add(
+                                LOG_TYPE_ACCOUNT,
+                                "OTP relogin失败达上限-标记禁用",
+                                {"source": event, "email": email, "error": error_str,
+                                 "fail_count": otp_fail_counter},
+                            )
+                        if account is not None:
+                            self._accounts[resolved] = account
+                            self._save_accounts()
             log_service.add(
                 LOG_TYPE_ACCOUNT,
                 "OTP免密登录失败",
-                {"source": event, "email": email, "error": str(result.get("error"))},
+                {"source": event, "email": email, "error": error_str,
+                 "fail_count": otp_fail_counter},
             )
             return
         token_data = {
@@ -1558,17 +1602,29 @@ class AccountService:
             self._save_accounts()
         return removed
 
+    _OTP_RELOGIN_MAX_FAILURES = 3
+
     def remove_invalid_token(self, access_token: str, event: str, quiet: bool = False) -> bool:
-        if not config.auto_remove_invalid_accounts:
-            self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
-            return False
-        removed = bool(self.delete_accounts([access_token])["removed"])
-        if removed:
-            log_service.add(LOG_TYPE_ACCOUNT, "自动移除异常账号",
-                            {"source": event, "token": anonymize_token(access_token)})
-        elif access_token:
-            self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
-        return removed
+        # Account có email (có thể relogin) KHÔNG được xóa khỏi pool: xóa rồi thì
+        # sweep relogin get_account() -> None, không bao giờ cứu lại được.
+        # Chỉ xóa khi không còn đường relogin (không email). Nghi ngờ banned vĩnh viễn
+        # (đã fail OTP/password relogin nhiều lần) -> 禁用 thay vì xóa.
+        account = self.get_account(access_token) or {}
+        email = str(account.get("email") or "").strip()
+        reloginable = bool(email)
+        if config.auto_remove_invalid_accounts and not reloginable:
+            removed = bool(self.delete_accounts([access_token])["removed"])
+            if removed:
+                log_service.add(LOG_TYPE_ACCOUNT, "自动移除异常账号",
+                                {"source": event, "token": anonymize_token(access_token)})
+            elif access_token:
+                self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
+            return removed
+        self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
+        if not quiet:
+            log_service.add(LOG_TYPE_ACCOUNT, "标记异常账号(可重新登录)",
+                            {"source": event, "token": anonymize_token(access_token), "email": email})
+        return False
 
     def get_account(self, access_token: str) -> dict | None:
         if not access_token:
